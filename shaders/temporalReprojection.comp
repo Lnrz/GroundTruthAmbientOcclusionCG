@@ -1,0 +1,74 @@
+#version 460 core
+
+layout(r16f, binding=0) uniform image2D aoBuffer;
+layout(rg16f, binding=1) readonly uniform image2D normalBuffer;
+layout(r32f, binding=2) readonly uniform image2D depthBuffer;
+layout(rg16f, binding=3) readonly uniform image2D motionField;
+layout(rg16f, binding=4) readonly uniform image2D normalHistory;
+layout(r32f, binding=5) readonly uniform image2D depthHistory;
+
+layout(binding=0) uniform sampler2D aoHistory;
+
+layout(std140, binding=0) uniform CameraData {
+    float A, B;
+    uvec2 windowSize;
+    vec3 viewRays[3];
+};
+
+layout(std140, binding=1) uniform ReprojectionParameters {
+    uint neighborHalfSize;
+    float depthThreshold;
+    float normalThreshold;
+    float learningRate;
+};
+
+vec2 octahedronFlip(vec2 point) {
+    return (1. - abs(point.yx)) * mix(vec2(-1.), vec2(+1.), greaterThanEqual(point, vec2(0.)));
+}
+
+vec3 octahedronDecode(vec2 point) {
+    const float z = 1. - abs(point.x) - abs(point.y);
+    return normalize(vec3(z >= 0 ? point : octahedronFlip(point), z));
+}
+
+float linearizeDepth(float nonlinear) {
+    return B / ((nonlinear * 2. - 1.) + A);
+}
+
+layout(local_size_x=16, local_size_y=16, local_size_z=1) in;
+
+void main() {
+    if (gl_GlobalInvocationID.x >= windowSize.x || gl_GlobalInvocationID.y >= windowSize.y) return;
+    const ivec2 pixelCoords = ivec2(gl_GlobalInvocationID.xy);
+    const vec2 pixelUv = (vec2(pixelCoords) + .5) / windowSize;
+    const vec2 oldUv = pixelUv - imageLoad(motionField, pixelCoords).xy;
+    const ivec2 oldCoords = ivec2(oldUv * windowSize);
+    const float pixelAo = imageLoad(aoBuffer, pixelCoords).x;
+
+    const int iNeighborHalfSize = int(neighborHalfSize);
+    float minAo = 1.;
+    float maxAo = 0.;
+    for (int i = -iNeighborHalfSize; i <= iNeighborHalfSize; i++)  {
+        for (int j = -iNeighborHalfSize; j <= iNeighborHalfSize; j++)  {
+            const ivec2 currCoords = pixelCoords + ivec2(i, j);
+            if (currCoords.x < 0 || currCoords.y < 0 || currCoords.x >= windowSize.x || currCoords.y >= windowSize.y) continue;
+            const float currAo = imageLoad(aoBuffer, currCoords).x;
+            minAo = min(minAo, currAo);
+            maxAo = max(maxAo, currAo);
+        }
+    }
+    const float oldAo = clamp(texture(aoHistory, oldUv).x, minAo, maxAo);
+
+    const vec3 pixelNormal = octahedronDecode(imageLoad(normalBuffer, pixelCoords).xy);
+    const vec3 oldNormal = octahedronDecode(imageLoad(normalHistory, oldCoords).xy);
+    const float pixelDepth = linearizeDepth(imageLoad(depthBuffer, pixelCoords).x);
+    const float oldDepth = linearizeDepth(imageLoad(depthHistory, oldCoords).x);
+    const bool isHistoryValid = !(
+        oldCoords.x < 0 || oldCoords.x >= windowSize.x ||
+        oldCoords.y < 0 || oldCoords.y >= windowSize.y ||
+        abs(pixelDepth - oldDepth) > depthThreshold ||
+        dot(pixelNormal, oldNormal) < normalThreshold
+    );
+    const float alpha = mix(1., learningRate, float(isHistoryValid));
+    imageStore(aoBuffer, pixelCoords, vec4(mix(oldAo, pixelAo, alpha)));
+}

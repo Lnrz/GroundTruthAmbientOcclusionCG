@@ -1,0 +1,49 @@
+#version 460 core
+
+layout(r16f, binding=0) uniform readonly image2D aoIn;
+layout(r32f, binding=1) uniform readonly image2D depthBuffer;
+layout(binding=2) uniform writeonly image2D aoOut;
+
+layout(std140, binding=0) uniform CameraData {
+    float A, B;
+    uvec2 windowSize;
+    vec3 viewRays[3];
+};
+
+layout(std140, binding=1) uniform FilterParameters {
+    uint filterHalfSize;
+    float pixelSigma;
+    float depthSigma;
+};
+
+float getLinearDepth(ivec2 coords) {
+    const float depth = imageLoad(depthBuffer, coords).x * 2. - 1.;
+    return B / (depth + A);
+}
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+void main() {
+    if (gl_GlobalInvocationID.x >= windowSize.x || gl_GlobalInvocationID.y >= windowSize.y) return;
+    const ivec2 pixelCoords = ivec2(gl_GlobalInvocationID.xy);
+    const float pixelDepth = getLinearDepth(pixelCoords);
+    const float pixelBand = -2. * pixelSigma * pixelSigma;
+    const float depthBand = -2. * depthSigma * depthSigma;
+    const int iHalfSize = int(filterHalfSize);
+    float accum = 0.;
+    float weightSum = 0.;
+    for (int xOffset = -iHalfSize; xOffset <= iHalfSize; xOffset++) {
+        for (int yOffset = -iHalfSize; yOffset <= iHalfSize; yOffset++) {
+            const ivec2 neighborCoords = pixelCoords + ivec2(xOffset, yOffset);
+            if (neighborCoords.x < 0 || neighborCoords.x >= windowSize.x ||
+                neighborCoords.y < 0 || neighborCoords.y >= windowSize.y) continue;
+            const float neighborDepth = getLinearDepth(neighborCoords);
+            const float sqrdDepthDiff = (neighborDepth - pixelDepth) * (neighborDepth - pixelDepth);
+            const float sqrdDist = xOffset * xOffset + yOffset * yOffset;
+            const float weight = exp(sqrdDist/pixelBand + sqrdDepthDiff/depthBand);
+            weightSum += weight;
+            accum += weight * imageLoad(aoIn, neighborCoords).x;
+        }
+    }
+    imageStore(aoOut, pixelCoords, vec4(accum / weightSum));
+}
